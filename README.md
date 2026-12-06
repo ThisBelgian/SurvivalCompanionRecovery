@@ -10,6 +10,14 @@ This plugin does not touch the script. It keeps `HC_Rule_CompanionNoHeal` at 0, 
 
 Mods that ship their own edited `HC_ManagerScript` with a separate toggle (such as SCM) use their own setting instead; use that mod's option there.
 
+## Performance
+
+No hooks, nothing runs per frame. Once a game is loaded, one small check runs on the main thread every second: one number compare, plus two flag reads per companion while on Survival. It only writes anything when something actually needs fixing.
+
+## Uninstalling
+
+The global is saved in your save file as 0. After removing the plugin, companions keep recovering until Survival is switched on again: set the difficulty to something else and back to Survival to restore vanilla behaviour.
+
 ## Settings
 
 `SurvivalCompanionRecovery.ini`:

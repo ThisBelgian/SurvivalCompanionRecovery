@@ -113,36 +113,54 @@ namespace
 		}
 	}
 
-	std::vector<RE::NiPointer<RE::Actor>> GetCompanions()
+	// At most two companions: the human companion and Dogmeat
+	struct Companions
 	{
-		std::vector<RE::NiPointer<RE::Actor>> result;
+		std::array<RE::NiPointer<RE::Actor>, 2> actors;
+		std::size_t                             count = 0;
+	};
+
+	Companions GetCompanions()
+	{
+		Companions result;
 		if (!g_followers) {
 			return result;
 		}
 		for (const auto id : g_companionAliasIDs) {
+			if (result.count == result.actors.size()) {
+				break;
+			}
 			RE::ObjectRefHandle handle;
 			g_followers->GetAliasedRef(&handle, id);
 			if (auto ref = handle.get(); ref) {
 				if (auto actor = ref->As<RE::Actor>(); actor) {
-					result.emplace_back(actor);
+					result.actors[result.count++] = RE::NiPointer<RE::Actor>(actor);
 				}
 			}
 		}
 		return result;
 	}
 
+	const char* NameOf(RE::Actor* a_actor)
+	{
+		const char* name = a_actor->GetDisplayFullName();
+		return name && *name ? name : "companion";
+	}
+
 	// Undo what the Survival script did to the current companions.
+	// Only reads two flags per companion unless something actually needs fixing.
 	void FixCompanions(const char* a_why)
 	{
-		for (const auto& actor : GetCompanions()) {
-			const char* name = actor->GetDisplayFullName();
+		auto companions = GetCompanions();
+		for (std::size_t i = 0; i < companions.count; ++i) {
+			auto actor = companions.actors[i].get();
 			if (actor->boolFlags.any(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery)) {
 				actor->boolFlags.reset(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery);
-				REX::INFO("{}: {} can recover from bleedout again", a_why, name ? name : "companion");
+				REX::INFO("{}: {} can recover from bleedout again", a_why, NameOf(actor));
 			}
 			if (g_needHealing && actor->GetActorValue(*g_needHealing) != 0.0F) {
 				actor->SetBaseActorValue(*g_needHealing, 0.0F);
-				REX::INFO("{}: {} no longer marked as needing a stimpak", a_why, name ? name : "companion");
+				REX::INFO("{}: {} no longer marked as needing a stimpak", a_why, NameOf(actor));
 			}
 		}
 	}
@@ -164,8 +182,14 @@ namespace
 		}
 	}
 
+	// One tiny task per second on the main thread, and only once a game is loaded.
+	// Nothing is hooked and nothing runs per frame.
 	void StartWatchdog()
 	{
+		if (!g_config.enabled || !g_rule) {
+			REX::INFO("Watchdog not started ({})", g_config.enabled ? "global not found" : "disabled in ini");
+			return;
+		}
 		std::thread([]() {
 			for (;;) {
 				std::this_thread::sleep_for(1s);
