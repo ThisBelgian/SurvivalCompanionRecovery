@@ -57,7 +57,7 @@ jobs:
 
             Requirements: Fallout 4 (AE 1.11.x, NG or OG), F4SE, Address Library for F4SE Plugins.
 
-            Install: add the zip with your mod manager, or copy the F4SE folder into Fallout 4\\Data.
+            Install: add the zip with your mod manager, or copy the F4SE folder into Fallout 4\Data.
 
       - name: Publish to dist branch
         if: github.ref == 'refs/heads/main'
