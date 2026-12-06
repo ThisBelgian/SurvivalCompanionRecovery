@@ -51,7 +51,13 @@ jobs:
           name: Survival Companion Recovery ${{ github.ref_name }}
           files: CompanionRecovery-Mod.zip
           body: |
-            Companions in bleedout get back up after combat on Survival difficulty, like on lower difficulties.
+            On Survival difficulty, companions in bleedout get back up after combat by themselves, like on the lower difficulties. No stimpak needed, and they are no longer sent home when you walk away.
+
+            No scripts or records are edited, so it works next to Unlimited Survival Mode and other Survival mods.
+
+            Requirements: Fallout 4 (AE 1.11.x, NG or OG), F4SE, Address Library for F4SE Plugins.
+
+            Install: add the zip with your mod manager, or copy the F4SE folder into Fallout 4\\Data.
 
       - name: Publish to dist branch
         if: github.ref == 'refs/heads/main'
