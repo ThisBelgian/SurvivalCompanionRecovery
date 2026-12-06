@@ -3,12 +3,10 @@ includes("lib/commonlibf4")
 
 -- set project constants
 set_project("SurvivalCompanionRecovery")
-set_version("0.1.0")
+set_version("1.0.0")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
-
-add_requires("minhook")
 
 -- add common rules
 add_rules("mode.debug", "mode.releasedbg")
@@ -21,8 +19,6 @@ target("SurvivalCompanionRecovery")
         author = "ThisBelgian",
         description = "Companions recover from bleedout after combat on Survival"
     })
-
-    add_packages("minhook")
 
     -- add src files
     add_files("src/**.cpp")

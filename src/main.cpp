@@ -1,42 +1,39 @@
 #include "pch.h"
 
-// TEST BUILD
-// ----------
-// Logs every distinct place in the game that asks PlayerCharacter::GetDifficultyLevel,
-// the first time each one does, with the value it got back. Callers listed in the ini
-// ([Test] sCallers) are told the difficulty is iReportAs (default 4 = Very Hard)
-// instead of Survival. Nothing else is changed.
+// Survival Companion Recovery
+// ---------------------------
+// On Survival, companions in bleedout don't get back up after combat: you have to
+// use a stimpak on them, and if you walk away they are sent home.
 //
-// Used to find the native Survival check that stops companions in bleedout from
-// recovering when combat ends: play a bit, get a companion downed, end combat,
-// walk away. The caller that first shows up at that moment is the one.
-
-#pragma intrinsic(_ReturnAddress)
+// That is done in Papyrus, by Hardcore:HC_ManagerScript:
+//   * the global HC_Rule_CompanionNoHeal is set to 1 when Survival starts
+//     (SetHardcoreMode sets every global in the HC_Rules form list)
+//   * while it is 1, every companion gets Actor.SetNoBleedoutRecovery(true)
+//     (CompanionSetNoBleedoutRecovery, on startup and on every companion change)
+//   * and OnEnterBleedout marks the companion as "in need of healing"
+//     (actor value HC_IsCompanionInNeedOfHealing) and registers a distance event
+//     that dismisses them when you get too far away
+//
+// This plugin never edits the script. It keeps HC_Rule_CompanionNoHeal at 0, which
+// the script itself already treats as "companions heal normally", and clears the
+// leftovers on the current companions (the no-recovery flag and the actor value)
+// from older saves or from the moment Survival switches on.
 
 namespace
 {
-	using GetDifficulty_t = std::int32_t (*)(RE::PlayerCharacter*);
-	GetDifficulty_t g_original = nullptr;
-	std::uintptr_t  g_base = 0;
-
-	struct Caller
+	struct Config
 	{
-		std::uintptr_t ret;
-		std::uint64_t  count;
+		bool enabled = true;
+		bool watchCompanions = true;
 	};
-	std::mutex          g_lock;
-	std::vector<Caller> g_callers;
-	std::uint64_t       g_totalCalls = 0;
+	Config g_config;
 
-	// Callers to lie to: return address -> label
-	struct Override
-	{
-		std::uintptr_t ret;
-		std::string    label;
-		std::uint64_t  count;
-	};
-	std::vector<Override> g_overrides;
-	std::int32_t          g_reportAs = 4;  // Very Hard
+	RE::TESGlobal*      g_rule = nullptr;          // HC_Rule_CompanionNoHeal
+	RE::TESQuest*       g_followers = nullptr;     // Followers
+	RE::ActorValueInfo* g_needHealing = nullptr;   // HC_IsCompanionInNeedOfHealing
+	std::vector<std::uint32_t> g_companionAliasIDs;  // "Companion", "DogmeatCompanion"
+
+	std::atomic<bool> g_gameLoaded{ false };
 
 	std::string Trim(std::string a_s)
 	{
@@ -48,9 +45,6 @@ namespace
 		return a_s.substr(b, e - b + 1);
 	}
 
-	// [Test]
-	// sCallers = 2228087+0x5C, 2228059+0x54B
-	// iReportAs = 4
 	void LoadSettings()
 	{
 		std::filesystem::path path = L"Data/F4SE/Plugins/SurvivalCompanionRecovery.ini";
@@ -64,7 +58,7 @@ namespace
 		}
 		std::ifstream in(path);
 		if (!in) {
-			REX::WARN("SurvivalCompanionRecovery.ini not found, nothing overridden");
+			REX::INFO("No ini found, using defaults");
 			return;
 		}
 		std::string line;
@@ -79,126 +73,105 @@ namespace
 			auto key = Trim(line.substr(0, eq));
 			std::transform(key.begin(), key.end(), key.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 			const auto value = Trim(line.substr(eq + 1));
-			if (key == "ireportas") {
-				try {
-					g_reportAs = std::stoi(value);
-				} catch (...) {
-					REX::WARN("Could not read iReportAs '{}', using 4", value);
+			const bool on = !(value == "0" || value == "false" || value == "False");
+			if (key == "benabled") {
+				g_config.enabled = on;
+			} else if (key == "bwatchcompanions") {
+				g_config.watchCompanions = on;
+			}
+		}
+		REX::INFO("Settings: bEnabled {}, bWatchCompanions {}", g_config.enabled, g_config.watchCompanions);
+	}
+
+	std::int32_t GetDifficulty()
+	{
+		using func_t = std::int32_t (*)(RE::PlayerCharacter*);
+		static REL::Relocation<func_t> func{ RE::ID::PlayerCharacter::GetDifficultyLevel };
+		auto player = RE::PlayerCharacter::GetSingleton();
+		return player ? func(player) : -1;
+	}
+
+	constexpr std::int32_t kSurvival = 6;
+
+	void FindForms()
+	{
+		g_rule = RE::TESForm::GetFormByEditorID<RE::TESGlobal>("HC_Rule_CompanionNoHeal");
+		g_followers = RE::TESForm::GetFormByEditorID<RE::TESQuest>("Followers");
+		g_needHealing = RE::TESForm::GetFormByEditorID<RE::ActorValueInfo>("HC_IsCompanionInNeedOfHealing");
+
+		REX::INFO("HC_Rule_CompanionNoHeal: {}", g_rule ? std::format("{:08X}", g_rule->GetFormID()) : "NOT FOUND"s);
+		REX::INFO("Followers quest: {}", g_followers ? std::format("{:08X}", g_followers->GetFormID()) : "NOT FOUND"s);
+		REX::INFO("HC_IsCompanionInNeedOfHealing: {}", g_needHealing ? std::format("{:08X}", g_needHealing->GetFormID()) : "NOT FOUND"s);
+
+		if (g_followers) {
+			for (const auto alias : g_followers->aliases) {
+				if (alias && (alias->aliasName == "Companion"sv || alias->aliasName == "DogmeatCompanion"sv)) {
+					g_companionAliasIDs.push_back(alias->aliasID);
+					REX::INFO("  alias {} = ID {}", alias->aliasName.c_str(), alias->aliasID);
 				}
-			} else if (key == "scallers") {
-				std::size_t pos = 0;
-				while (pos <= value.size()) {
-					auto next = value.find(',', pos);
-					if (next == std::string::npos) {
-						next = value.size();
-					}
-					const auto item = Trim(value.substr(pos, next - pos));
-					pos = next + 1;
-					if (item.empty()) {
-						continue;
-					}
-					const auto plus = item.find('+');
-					try {
-						const std::uint64_t id = std::stoull(item.substr(0, plus));
-						const std::uint64_t off = plus == std::string::npos ? 0 : std::stoull(item.substr(plus + 1), nullptr, 0);
-						const auto addr = REL::ID(id).address();
-						if (addr == 0) {
-							REX::WARN("ID {} not found in the address library, skipped", id);
-							continue;
-						}
-						g_overrides.push_back({ addr + off, item, 0 });
-						REX::INFO("Override: {} (RVA {:X}) will be told difficulty {}", item, addr + off - g_base, g_reportAs);
-					} catch (...) {
-						REX::WARN("Could not read caller '{}', skipped", item);
-					}
+			}
+		}
+	}
+
+	std::vector<RE::NiPointer<RE::Actor>> GetCompanions()
+	{
+		std::vector<RE::NiPointer<RE::Actor>> result;
+		if (!g_followers) {
+			return result;
+		}
+		for (const auto id : g_companionAliasIDs) {
+			RE::ObjectRefHandle handle;
+			g_followers->GetAliasedRef(&handle, id);
+			if (auto ref = handle.get(); ref) {
+				if (auto actor = ref->As<RE::Actor>(); actor) {
+					result.emplace_back(actor);
 				}
 			}
 		}
+		return result;
 	}
 
-	std::pair<std::uint64_t, std::uint64_t> NearestID(std::uintptr_t a_rva)
+	// Undo what the Survival script did to the current companions.
+	void FixCompanions(const char* a_why)
 	{
-		const auto& db = *REL::Offset2ID::GetSingleton();
-		if (db.size() == 0) {
-			return { 0, a_rva };
-		}
-		auto it = std::upper_bound(db.begin(), db.end(), a_rva, [](std::uintptr_t a_value, const auto& a_elem) {
-			return a_value < a_elem.offset;
-		});
-		if (it == db.begin()) {
-			return { 0, a_rva };
-		}
-		--it;
-		return { it->id, a_rva - it->offset };
-	}
-
-	std::int32_t Hook(RE::PlayerCharacter* a_player)
-	{
-		const auto ret = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
-		auto value = g_original(a_player);
-
-		std::scoped_lock lock(g_lock);
-		++g_totalCalls;
-		for (auto& o : g_overrides) {
-			if (o.ret == ret) {
-				if (++o.count <= 50) {
-					REX::INFO("OVERRIDE #{}: {} asked, real difficulty {}, told {}", o.count, o.label, value, g_reportAs);
-				}
-				value = g_reportAs;
-				break;
+		for (const auto& actor : GetCompanions()) {
+			const char* name = actor->GetDisplayFullName();
+			if (actor->boolFlags.any(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery)) {
+				actor->boolFlags.reset(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery);
+				REX::INFO("{}: {} can recover from bleedout again", a_why, name ? name : "companion");
 			}
-		}
-		for (auto& c : g_callers) {
-			if (c.ret == ret) {
-				++c.count;
-				return value;
-			}
-		}
-		g_callers.push_back({ ret, 1 });
-		const auto [id, delta] = NearestID(ret - g_base);
-		REX::INFO("NEW caller #{}: return RVA {:X} = ID {} + 0x{:X} (difficulty {})",
-			g_callers.size(), ret - g_base, id, delta, value);
-		return value;
-	}
-
-	// Every 30 s, a summary so quiet periods are visible in the log
-	void Summary()
-	{
-		std::scoped_lock lock(g_lock);
-		REX::INFO("-- {} distinct callers, {} calls so far --", g_callers.size(), g_totalCalls);
-		for (const auto& o : g_overrides) {
-			if (o.count) {
-				REX::INFO("   override {}: {} calls", o.label, o.count);
+			if (g_needHealing && actor->GetActorValue(*g_needHealing) != 0.0F) {
+				actor->SetBaseActorValue(*g_needHealing, 0.0F);
+				REX::INFO("{}: {} no longer marked as needing a stimpak", a_why, name ? name : "companion");
 			}
 		}
 	}
 
-	void Install()
+	// Runs on the main thread
+	void Enforce(const char* a_why, bool a_forceFix)
 	{
-		g_base = REX::FModule::GetExecutingModule().GetBaseAddress();
-
-		auto o2i = REL::Offset2ID::GetSingleton();
-		o2i->load_v2();
-		if (o2i->size() == 0) {
-			o2i->load_v5();
-		}
-
-		const auto target = REL::Relocation<std::uintptr_t>{ RE::ID::PlayerCharacter::GetDifficultyLevel }.address();
-		REX::INFO("GetDifficultyLevel at RVA {:X}", target - g_base);
-		LoadSettings();
-
-		if (MH_Initialize() != MH_OK ||
-			MH_CreateHook(reinterpret_cast<void*>(target), reinterpret_cast<void*>(&Hook), reinterpret_cast<void**>(&g_original)) != MH_OK ||
-			MH_EnableHook(reinterpret_cast<void*>(target)) != MH_OK) {
-			REX::WARN("Failed to hook GetDifficultyLevel");
+		if (!g_config.enabled || !g_rule) {
 			return;
 		}
-		REX::INFO("Hook installed.");
+		bool fix = a_forceFix;
+		if (g_rule->value != 0.0F) {
+			REX::INFO("{}: HC_Rule_CompanionNoHeal was {}, set back to 0", a_why, g_rule->value);
+			g_rule->value = 0.0F;
+			fix = true;
+		}
+		if (fix || (g_config.watchCompanions && GetDifficulty() == kSurvival)) {
+			FixCompanions(a_why);
+		}
+	}
 
+	void StartWatchdog()
+	{
 		std::thread([]() {
 			for (;;) {
-				std::this_thread::sleep_for(std::chrono::seconds(30));
-				Summary();
+				std::this_thread::sleep_for(1s);
+				if (g_gameLoaded.load(std::memory_order_relaxed)) {
+					F4SE::GetTaskInterface()->AddTask([]() { Enforce("Check", false); });
+				}
 			}
 		}).detach();
 	}
@@ -207,10 +180,18 @@ namespace
 	{
 		switch (a_msg->type) {
 		case F4SE::MessagingInterface::kGameDataReady:
-			Install();
+			FindForms();
+			Enforce("Game data loaded", false);
+			StartWatchdog();
 			break;
 		case F4SE::MessagingInterface::kPostLoadGame:
-			REX::INFO("== Save loaded ==");
+			REX::INFO("== Save loaded (difficulty {}) ==", GetDifficulty());
+			g_gameLoaded = true;
+			Enforce("Save loaded", true);
+			break;
+		case F4SE::MessagingInterface::kNewGame:
+			g_gameLoaded = true;
+			Enforce("New game", true);
 			break;
 		default:
 			break;
@@ -221,7 +202,8 @@ namespace
 F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
 {
 	F4SE::Init(a_f4se);
+	LoadSettings();
 	F4SE::GetMessagingInterface()->RegisterListener(MessageHandler);
-	REX::INFO("SurvivalCompanionRecovery TEST BUILD loaded on Fallout 4 {}", a_f4se->RuntimeVersion().string());
+	REX::INFO("SurvivalCompanionRecovery loaded on Fallout 4 {}", a_f4se->RuntimeVersion().string());
 	return true;
 }
