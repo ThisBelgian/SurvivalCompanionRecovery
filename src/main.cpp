@@ -141,8 +141,8 @@ namespace
 		++g_totalCalls;
 		for (auto& o : g_overrides) {
 			if (o.ret == ret) {
-				if (o.count++ == 0) {
-					REX::INFO("OVERRIDE first use: {} asked, real difficulty {}, told {}", o.label, value, g_reportAs);
+				if (++o.count <= 50) {
+					REX::INFO("OVERRIDE #{}: {} asked, real difficulty {}, told {}", o.count, o.label, value, g_reportAs);
 				}
 				value = g_reportAs;
 				break;
