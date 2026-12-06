@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get CommonLibF4 (jarari multi-runtime fork, OG + NG + AE)
+        run: |
+          git clone --recurse-submodules -b agent/fix-bhk-pickdata-ae https://github.com/jarari/CommonLibF4 lib/commonlibf4
+          git -C lib/commonlibf4 checkout bd6b320765b53842b935083831ca90b095790a51
+          git -C lib/commonlibf4 submodule update --init --recursive
+
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Build
+        run: |
+          xmake config -y -m releasedbg
+          xmake build -y -v
+
+      - name: Package mod
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Recurse build -Filter SurvivalCompanionRecovery.dll | Select-Object -First 1
+          New-Item -ItemType Directory -Force out/F4SE/Plugins | Out-Null
+          Copy-Item $dll.FullName out/F4SE/Plugins/
+          Copy-Item SurvivalCompanionRecovery.ini out/F4SE/Plugins/
+          Compress-Archive -Path out/F4SE -DestinationPath CompanionRecovery-Mod.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CompanionRecovery-Mod
+          path: CompanionRecovery-Mod.zip
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Survival Companion Recovery ${{ github.ref_name }}
+          files: CompanionRecovery-Mod.zip
+          body: |
+            Companions in bleedout get back up after combat on Survival difficulty, like on lower difficulties.
+
+      - name: Publish to dist branch
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          Copy-Item CompanionRecovery-Mod.zip $env:RUNNER_TEMP/
+          git checkout --orphan dist
+          git rm -rf --cached . | Out-Null
+          Copy-Item $env:RUNNER_TEMP/CompanionRecovery-Mod.zip .
+          git add -f CompanionRecovery-Mod.zip
+          git commit -m "Build $env:GITHUB_SHA"
+          git push -f origin dist
