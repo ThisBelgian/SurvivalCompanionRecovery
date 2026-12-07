@@ -24,6 +24,7 @@ The global is saved in your save file as 0. After removing the plugin, companion
 
 * `bEnabled`: 1 = companions recover on Survival, 0 = vanilla
 * `bWatchCompanions`: 1 = every second on Survival, make sure the current companions can recover
+* `bRobotsOnly`: 1 = only robot companions (anything with the `ActorTypeRobot` keyword: Codsworth, Curie in her robot body, Ada, Automatron and modded robots) get back up. Humanoid companions and Dogmeat keep Survival's rule and need a stimpak. In this mode Survival's own rule stays on, and the plugin only lets robots off. If a robot is still down when you walk far away, Survival can still send it home; once it is back up, walking away is safe.
 
 ## Credits
 

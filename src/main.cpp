@@ -25,12 +25,14 @@ namespace
 	{
 		bool enabled = true;
 		bool watchCompanions = true;
+		bool robotsOnly = false;
 	};
 	Config g_config;
 
 	RE::TESGlobal*      g_rule = nullptr;          // HC_Rule_CompanionNoHeal
 	RE::TESQuest*       g_followers = nullptr;     // Followers
 	RE::ActorValueInfo* g_needHealing = nullptr;   // HC_IsCompanionInNeedOfHealing
+	RE::BGSKeyword*     g_robotKeyword = nullptr;  // ActorTypeRobot
 	std::vector<std::uint32_t> g_companionAliasIDs;  // "Companion", "DogmeatCompanion"
 
 	std::atomic<bool> g_gameLoaded{ false };
@@ -78,9 +80,11 @@ namespace
 				g_config.enabled = on;
 			} else if (key == "bwatchcompanions") {
 				g_config.watchCompanions = on;
+			} else if (key == "brobotsonly") {
+				g_config.robotsOnly = on;
 			}
 		}
-		REX::INFO("Settings: bEnabled {}, bWatchCompanions {}", g_config.enabled, g_config.watchCompanions);
+		REX::INFO("Settings: bEnabled {}, bWatchCompanions {}, bRobotsOnly {}", g_config.enabled, g_config.watchCompanions, g_config.robotsOnly);
 	}
 
 	std::int32_t GetDifficulty()
@@ -98,10 +102,15 @@ namespace
 		g_rule = RE::TESForm::GetFormByEditorID<RE::TESGlobal>("HC_Rule_CompanionNoHeal");
 		g_followers = RE::TESForm::GetFormByEditorID<RE::TESQuest>("Followers");
 		g_needHealing = RE::TESForm::GetFormByEditorID<RE::ActorValueInfo>("HC_IsCompanionInNeedOfHealing");
+		g_robotKeyword = RE::TESForm::GetFormByEditorID<RE::BGSKeyword>("ActorTypeRobot");
 
 		REX::INFO("HC_Rule_CompanionNoHeal: {}", g_rule ? std::format("{:08X}", g_rule->GetFormID()) : "NOT FOUND"s);
 		REX::INFO("Followers quest: {}", g_followers ? std::format("{:08X}", g_followers->GetFormID()) : "NOT FOUND"s);
 		REX::INFO("HC_IsCompanionInNeedOfHealing: {}", g_needHealing ? std::format("{:08X}", g_needHealing->GetFormID()) : "NOT FOUND"s);
+		REX::INFO("ActorTypeRobot: {}", g_robotKeyword ? std::format("{:08X}", g_robotKeyword->GetFormID()) : "NOT FOUND"s);
+		if (g_config.robotsOnly && !g_robotKeyword) {
+			REX::WARN("bRobotsOnly is on but ActorTypeRobot was not found: no companion will be treated as a robot");
+		}
 
 		if (g_followers) {
 			for (const auto alias : g_followers->aliases) {
@@ -147,6 +156,26 @@ namespace
 		return name && *name ? name : "companion";
 	}
 
+	bool IsRobot(RE::Actor* a_actor)
+	{
+		return g_robotKeyword && a_actor->HasKeywordHelper(g_robotKeyword, nullptr);
+	}
+
+	// bRobotsOnly: humanoid companions (and Dogmeat) keep the vanilla Survival rule.
+	// Only needed when the rule was just switched back on, because the script only
+	// applies it when someone joins or Survival starts.
+	void RestoreHumanoidRule(const char* a_why)
+	{
+		auto companions = GetCompanions();
+		for (std::size_t i = 0; i < companions.count; ++i) {
+			auto actor = companions.actors[i].get();
+			if (!IsRobot(actor) && !actor->boolFlags.any(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery)) {
+				actor->boolFlags.set(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery);
+				REX::INFO("{}: {} needs a stimpak again (not a robot)", a_why, NameOf(actor));
+			}
+		}
+	}
+
 	// Undo what the Survival script did to the current companions.
 	// Only reads two flags per companion unless something actually needs fixing.
 	void FixCompanions(const char* a_why)
@@ -154,6 +183,9 @@ namespace
 		auto companions = GetCompanions();
 		for (std::size_t i = 0; i < companions.count; ++i) {
 			auto actor = companions.actors[i].get();
+			if (g_config.robotsOnly && !IsRobot(actor)) {
+				continue;
+			}
 			if (actor->boolFlags.any(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery)) {
 				actor->boolFlags.reset(RE::Actor::BOOL_FLAGS::kNoBleedoutRecovery);
 				REX::INFO("{}: {} can recover from bleedout again", a_why, NameOf(actor));
@@ -171,13 +203,23 @@ namespace
 		if (!g_config.enabled || !g_rule) {
 			return;
 		}
-		bool fix = a_forceFix;
-		if (g_rule->value != 0.0F) {
+		bool       fix = a_forceFix;
+		const bool survival = GetDifficulty() == kSurvival;
+		if (g_config.robotsOnly) {
+			// Survival's own rule stays on for everyone, and robots are let off.
+			// A save made with bRobotsOnly off has the rule at 0: switch it back on.
+			if (survival && g_rule->value == 0.0F) {
+				REX::INFO("{}: bRobotsOnly, HC_Rule_CompanionNoHeal set back to 1", a_why);
+				g_rule->value = 1.0F;
+				RestoreHumanoidRule(a_why);
+				fix = true;
+			}
+		} else if (g_rule->value != 0.0F) {
 			REX::INFO("{}: HC_Rule_CompanionNoHeal was {}, set back to 0", a_why, g_rule->value);
 			g_rule->value = 0.0F;
 			fix = true;
 		}
-		if (fix || (g_config.watchCompanions && GetDifficulty() == kSurvival)) {
+		if (fix || ((g_config.watchCompanions || g_config.robotsOnly) && survival)) {
 			FixCompanions(a_why);
 		}
 	}
